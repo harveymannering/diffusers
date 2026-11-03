@@ -414,6 +414,20 @@ def parse_args(input_args=None):
         " `--validation_epochs` epochs.",
     )
     parser.add_argument(
+        "--validation_loss_splits",
+        type=str,
+        default=None,
+        help="Comma-separated dataset splits (e.g. `validation,validation_real`) to compute a held-out loss on"
+        " whenever validation images are generated. Each sample keeps fixed noise and a fixed timestep, so the"
+        " loss is comparable across steps. Logged per split, and per `source` when the dataset has that column.",
+    )
+    parser.add_argument(
+        "--validation_loss_max_samples",
+        type=int,
+        default=None,
+        help="Use at most this many samples from each `--validation_loss_splits` split (a fixed random subset).",
+    )
+    parser.add_argument(
         "--validation_num_inference_steps",
         type=int,
         default=40,
@@ -860,6 +874,8 @@ class DreamBoothDataset(Dataset):
         # 32, not the usual 16: both latent dimensions have to be even to fill 2x2 slots.
         bucket_divisibility=SIZE_MULTIPLE_OF,
         bucket_base_resolutions=None,
+        split="train",
+        random_flip=None,
     ):
         self.size = size
         self.resolution = size
@@ -868,6 +884,8 @@ class DreamBoothDataset(Dataset):
         self.instance_prompt = instance_prompt
         self.custom_instance_prompts = None
         self.class_prompt = class_prompt
+        # The dataset's `source` column, when it has one, so losses can be broken down per source.
+        self.sources = None
 
         # Explicit user-provided bucket list (or None). The concrete list of buckets actually used is
         # built from the data in `self.buckets` during preprocessing below.
@@ -895,8 +913,11 @@ class DreamBoothDataset(Dataset):
                 args.dataset_config_name,
                 cache_dir=args.cache_dir,
             )
+            if split not in dataset:
+                raise ValueError(f"Split '{split}' not found in the dataset. Splits are: {', '.join(dataset)}")
+            split_dataset = dataset[split]
             # Preprocessing the datasets.
-            column_names = dataset["train"].column_names
+            column_names = split_dataset.column_names
 
             # 6. Get the column names for input/target.
             if args.image_column is None:
@@ -908,18 +929,20 @@ class DreamBoothDataset(Dataset):
                     raise ValueError(
                         f"`--image_column` value '{args.image_column}' not found in dataset columns. Dataset columns are: {', '.join(column_names)}"
                     )
-            instance_images = dataset["train"][image_column]
 
             if args.cond_image_column not in column_names:
                 raise ValueError(
                     f"`--cond_image_column` value '{args.cond_image_column}' not found in dataset columns. Dataset "
                     f"columns are: {', '.join(column_names)}"
                 )
-            cond_images = dataset["train"][args.cond_image_column]
-            if len(cond_images) != len(instance_images):
-                raise ValueError(
-                    f"The dataset has {len(instance_images)} target images but {len(cond_images)} condition images."
-                )
+            # Decoded one row at a time: reading a whole image column decodes every image up front, which for
+            # full-resolution pairs is more memory than the job has.
+            image_pairs = (
+                (row[image_column], row[args.cond_image_column])
+                for row in split_dataset.select_columns([image_column, args.cond_image_column])
+            )
+            if "source" in column_names:
+                self.sources = [source for source in split_dataset["source"] for _ in range(repeats)]
 
             if args.caption_column is None:
                 logger.info(
@@ -933,7 +956,7 @@ class DreamBoothDataset(Dataset):
                     raise ValueError(
                         f"`--caption_column` value '{args.caption_column}' not found in dataset columns. Dataset columns are: {', '.join(column_names)}"
                     )
-                custom_instance_prompts = dataset["train"][args.caption_column]
+                custom_instance_prompts = split_dataset[args.caption_column]
                 # create final list of captions according to --repeats
                 self.custom_instance_prompts = []
                 for caption in custom_instance_prompts:
@@ -944,20 +967,15 @@ class DreamBoothDataset(Dataset):
                 raise ValueError("Instance images root doesn't exists.")
 
             instance_images = [Image.open(path) for path in list(Path(instance_data_root).iterdir())]
+            image_pairs = zip(instance_images, cond_images)
             self.custom_instance_prompts = None
-
-        self.instance_images = []
-        self.cond_images = []
-        for img, cond_img in zip(instance_images, cond_images):
-            self.instance_images.extend(itertools.repeat(img, repeats))
-            self.cond_images.extend(itertools.repeat(cond_img, repeats))
 
         self.pixel_values = []
         self.cond_pixel_values = []
         self.cond_pil_images = []
         self.buckets = []
         bucket_to_idx = {}
-        for image, cond_image in zip(self.instance_images, self.cond_images):
+        for image, cond_image in image_pairs:
             image = exif_transpose(image)
             cond_image = exif_transpose(cond_image)
             # RGBA, not RGB: this VAE takes and returns four channels.
@@ -975,20 +993,21 @@ class DreamBoothDataset(Dataset):
                 self.buckets.append(target)
             bucket_idx = bucket_to_idx[target]
 
-            # based on the bucket assignment, define the transformations
-            image, cond_tensor, cond_pil = self.train_transform_pair(
-                image,
-                cond_image,
-                size=target,
-                center_crop=args.center_crop,
-                random_flip=args.random_flip,
-            )
-            self.pixel_values.append((image, bucket_idx))
-            self.cond_pixel_values.append((cond_tensor, bucket_idx))
-            # The vision-language model reads the condition image as pixels, so the cropped frame is kept as well.
-            self.cond_pil_images.append(cond_pil)
+            # based on the bucket assignment, define the transformations. Each repeat gets its own crop and flip.
+            for _ in range(repeats):
+                image_tensor, cond_tensor, cond_pil = self.train_transform_pair(
+                    image,
+                    cond_image,
+                    size=target,
+                    center_crop=args.center_crop,
+                    random_flip=args.random_flip if random_flip is None else random_flip,
+                )
+                self.pixel_values.append((image_tensor, bucket_idx))
+                self.cond_pixel_values.append((cond_tensor, bucket_idx))
+                # The vision-language model reads the condition image as pixels, so the cropped frame is kept as well.
+                self.cond_pil_images.append(cond_pil)
 
-        self.num_instance_images = len(self.instance_images)
+        self.num_instance_images = len(self.pixel_values)
         self._length = self.num_instance_images
 
         if class_data_root is not None:
@@ -1775,6 +1794,68 @@ def main(args):
             "Prompt embedding cache has unfilled entries."
         )
 
+    # Held-out pairs for the validation loss, encoded now while the VAE and text encoder are loaded. Each sample gets
+    # its noise and timestep drawn once from a seeded generator, so the loss only moves when the model does.
+    validation_loss_samples = {}
+    if args.validation_loss_splits:
+        generator = torch.Generator().manual_seed(args.seed if args.seed is not None else 0)
+        for split in [s.strip() for s in args.validation_loss_splits.split(",") if s.strip()]:
+            split_dataset = DreamBoothDataset(
+                instance_data_root=None,
+                instance_prompt=args.instance_prompt,
+                class_prompt=None,
+                size=args.resolution,
+                center_crop=args.center_crop,
+                buckets=buckets,
+                use_aspect_ratio_buckets=use_aspect_ratio_buckets,
+                split=split,
+                random_flip=False,
+            )
+            indices = list(range(len(split_dataset)))
+            if args.validation_loss_max_samples is not None and len(indices) > args.validation_loss_max_samples:
+                indices = sorted(random.Random(args.seed).sample(indices, args.validation_loss_max_samples))
+            samples = []
+            for idx in tqdm(indices, desc=f"Caching validation loss samples ({split})"):
+                example = collate_fn([split_dataset[idx]])
+                with torch.no_grad():
+                    with offload_models(vae, device=accelerator.device, offload=args.offload):
+                        # Both taken at the mode, so the target does not change between evaluations either.
+                        latents = vae.encode(
+                            example["pixel_values"].to(accelerator.device, dtype=vae.dtype)
+                        ).latent_dist.mode()
+                        cond_latents = vae.encode(
+                            example["cond_pixel_values"].to(accelerator.device, dtype=vae.dtype)
+                        ).latent_dist.mode()
+                    with offload_models(text_encoding_pipeline, device=accelerator.device, offload=args.offload):
+                        prompt_embeds, prompt_embeds_mask, image_pad_mask = compute_text_embeddings(
+                            example["instance_prompts"][0], text_encoding_pipeline, example["cond_pil_images"][0]
+                        )
+                u = compute_density_for_timestep_sampling(
+                    weighting_scheme=args.weighting_scheme,
+                    batch_size=1,
+                    logit_mean=args.logit_mean,
+                    logit_std=args.logit_std,
+                    mode_scale=args.mode_scale,
+                    generator=generator,
+                )
+                samples.append(
+                    {
+                        "latents": latents,
+                        "cond_latents": cond_latents,
+                        "noise": torch.randn(latents.shape, generator=generator).to(latents),
+                        "timesteps": noise_scheduler_copy.timesteps[
+                            (u * noise_scheduler_copy.config.num_train_timesteps).long()
+                        ],
+                        "prompt_embeds": prompt_embeds,
+                        "prompt_embeds_mask": prompt_embeds_mask,
+                        "image_pad_mask": image_pad_mask,
+                        "source": split_dataset.sources[idx] if split_dataset.sources else None,
+                    }
+                )
+            validation_loss_samples[split] = samples
+            logger.info(f"Validation loss: {len(samples)} samples from split '{split}'.")
+            del split_dataset
+
     # move back to cpu before deleting to ensure memory is freed see: https://github.com/huggingface/diffusers/issues/11376#issue-3008144624
     if args.cache_latents:
         vae = vae.to("cpu")
@@ -1881,7 +1962,126 @@ def main(args):
             sigma = sigma.unsqueeze(-1)
         return sigma
 
+    def flow_matching_loss(
+        model_input, cond_model_input, noise, timesteps, prompt_embeds, prompt_embeds_mask, image_pad_mask
+    ):
+        """Noise the normalised target latents to `timesteps`, predict the velocity with the condition latents in
+        front, and return the weighted MSE per sample. Shared by the training step and the validation loss."""
+        bsz = model_input.shape[0]
+        # Add noise according to flow matching.
+        # zt = (1 - texp) * x + texp * z1
+        sigmas = get_sigmas(timesteps, n_dim=model_input.ndim, dtype=model_input.dtype)
+        noisy_model_input = (1.0 - sigmas) * model_input + sigmas * noise
+
+        # Predict the noise residual. A batch is single-bucket, so the latent height/width are shared
+        # across the batch; derive them from the latents to support aspect-ratio buckets.
+        latent_height, latent_width = model_input.shape[3], model_input.shape[4]
+        cond_latent_height, cond_latent_width = cond_model_input.shape[3], cond_model_input.shape[4]
+        # One shape per image in the sequence, ordered [condition, target].
+        img_shapes = [[(1, cond_latent_height, cond_latent_width), (1, latent_height, latent_width)]] * bsz
+        # Latents are consumed unpatched, so packing is a plain spatial flatten.
+        packed_noisy_model_input = QwenImage21Pipeline._pack_latents(
+            noisy_model_input,
+            batch_size=bsz,
+            num_channels_latents=model_input.shape[1],
+            height=latent_height,
+            width=latent_width,
+        )
+        packed_cond_model_input = QwenImage21Pipeline._pack_latents(
+            cond_model_input,
+            batch_size=cond_model_input.shape[0],
+            num_channels_latents=cond_model_input.shape[1],
+            height=cond_latent_height,
+            width=cond_latent_width,
+        )
+        # Condition latents lead, noisy target follows, the order `img_shapes` declares.
+        packed_input = torch.cat([packed_cond_model_input, packed_noisy_model_input], dim=1)
+        # `img_mask` marks which positions over [prompt tokens, target slots] stand for image latents, one
+        # slot per 2x2 group. The prompt half comes from the encoder, where the vision tokens sit.
+        target_slots = (latent_height * latent_width) // 4
+        cond_slots = (cond_latent_height * cond_latent_width) // 4
+        if int(image_pad_mask[0].sum()) != cond_slots:
+            raise ValueError(
+                f"The prompt carries {int(image_pad_mask[0].sum())} condition-image slots but the condition "
+                f"latents need {cond_slots}. The vision-language processor resizes images below its minimum "
+                f"pixel count, so a condition image this small ({cond_latent_height * 16}x"
+                f"{cond_latent_width * 16}) does not line up. Train at a larger resolution."
+            )
+        img_mask = torch.cat(
+            [
+                image_pad_mask,
+                torch.ones(bsz, target_slots, dtype=image_pad_mask.dtype, device=accelerator.device),
+            ],
+            dim=1,
+        )
+        model_pred = transformer(
+            hidden_states=packed_input,
+            encoder_hidden_states=prompt_embeds,
+            encoder_hidden_states_mask=prompt_embeds_mask,
+            timestep=timesteps / 1000,
+            img_shapes=img_shapes,
+            img_mask=img_mask,
+            return_dict=False,
+        )[0]
+        # The prediction spans the joint sequence, so keep the target's tail, as `__call__` does.
+        model_pred = model_pred[:, -packed_noisy_model_input.shape[1] :]
+        model_pred = QwenImage21Pipeline._unpack_latents(
+            model_pred, latent_height * vae_scale_factor, latent_width * vae_scale_factor, vae_scale_factor
+        )
+
+        # these weighting schemes use a uniform timestep sampling
+        # and instead post-weight the loss
+        weighting = compute_loss_weighting_for_sd3(weighting_scheme=args.weighting_scheme, sigmas=sigmas)
+
+        target = noise - model_input
+        return torch.mean(
+            (weighting.float() * (model_pred.float() - target.float()) ** 2).reshape(target.shape[0], -1),
+            1,
+        )
+
+    def compute_validation_loss():
+        """Mean loss over each `--validation_loss_splits` split, and over each source within it."""
+        transformer.eval()
+        logs = {}
+        with torch.no_grad():
+            for split, samples in validation_loss_samples.items():
+                losses_by_source = {}
+                for sample in tqdm(samples, desc=f"Validation loss ({split})", leave=False):
+                    model_input = ((sample["latents"] - latents_mean) * latents_std).to(dtype=weight_dtype)
+                    cond_model_input = ((sample["cond_latents"] - latents_mean) * latents_std).to(dtype=weight_dtype)
+                    loss = flow_matching_loss(
+                        model_input,
+                        cond_model_input,
+                        sample["noise"].to(dtype=weight_dtype),
+                        sample["timesteps"].to(accelerator.device),
+                        sample["prompt_embeds"],
+                        sample["prompt_embeds_mask"],
+                        sample["image_pad_mask"].to(accelerator.device),
+                    )
+                    losses_by_source.setdefault(sample["source"], []).append(loss.item())
+                all_losses = [loss for losses in losses_by_source.values() for loss in losses]
+                logs[f"val_loss/{split}"] = sum(all_losses) / len(all_losses)
+                for source, losses in losses_by_source.items():
+                    if source is not None and len(losses_by_source) > 1:
+                        logs[f"val_loss/{split}/{source}"] = sum(losses) / len(losses)
+        transformer.train()
+        return logs
+
+    # Training loss averaged over the steps since the last validation, logged next to the validation loss.
+    train_losses_since_validation = []
+
     def log_intermediate_validation(step):
+        if validation_loss_samples:
+            logs = compute_validation_loss()
+            if train_losses_since_validation:
+                logs["train_loss_avg"] = sum(train_losses_since_validation) / len(train_losses_since_validation)
+                train_losses_since_validation.clear()
+            logger.info(f"Validation loss at step {global_step}: {logs}")
+            accelerator.log(logs, step=global_step)
+            # Also kept as plain text in the output folder, for plotting without the tracker.
+            with open(os.path.join(args.output_dir, "validation_loss.jsonl"), "a") as f:
+                f.write(json.dumps({"step": global_step, **logs}) + "\n")
+
         # create pipeline. The prompt is supplied as embeddings, so no text encoder is loaded.
         pipeline = QwenImage21ValidationPipeline.from_pretrained(
             args.pretrained_model_name_or_path,
@@ -1970,97 +2170,16 @@ def main(args):
                 indices = (u * noise_scheduler_copy.config.num_train_timesteps).long()
                 timesteps = noise_scheduler_copy.timesteps[indices].to(device=model_input.device)
 
-                # Add noise according to flow matching.
-                # zt = (1 - texp) * x + texp * z1
-                sigmas = get_sigmas(timesteps, n_dim=model_input.ndim, dtype=model_input.dtype)
-                noisy_model_input = (1.0 - sigmas) * model_input + sigmas * noise
-
-                # Predict the noise residual. A batch is single-bucket, so the latent height/width are shared
-                # across the batch; derive them from the latents to support aspect-ratio buckets.
-                latent_height, latent_width = model_input.shape[3], model_input.shape[4]
-                cond_latent_height, cond_latent_width = cond_model_input.shape[3], cond_model_input.shape[4]
-                # One shape per image in the sequence, ordered [condition, target].
-                img_shapes = [[(1, cond_latent_height, cond_latent_width), (1, latent_height, latent_width)]] * bsz
-                # Latents are consumed unpatched, so packing is a plain spatial flatten.
-                packed_noisy_model_input = QwenImage21Pipeline._pack_latents(
-                    noisy_model_input,
-                    batch_size=model_input.shape[0],
-                    num_channels_latents=model_input.shape[1],
-                    height=latent_height,
-                    width=latent_width,
-                )
-                packed_cond_model_input = QwenImage21Pipeline._pack_latents(
+                # `--with_prior_preservation` is rejected in `parse_args`, so every sample is an instance sample.
+                loss = flow_matching_loss(
+                    model_input,
                     cond_model_input,
-                    batch_size=cond_model_input.shape[0],
-                    num_channels_latents=cond_model_input.shape[1],
-                    height=cond_latent_height,
-                    width=cond_latent_width,
-                )
-                # Condition latents lead, noisy target follows, the order `img_shapes` declares.
-                packed_input = torch.cat([packed_cond_model_input, packed_noisy_model_input], dim=1)
-                # `img_mask` marks which positions over [prompt tokens, target slots] stand for image latents, one
-                # slot per 2x2 group. The prompt half comes from the encoder, where the vision tokens sit.
-                target_slots = (latent_height * latent_width) // 4
-                cond_slots = (cond_latent_height * cond_latent_width) // 4
-                if int(image_pad_mask[0].sum()) != cond_slots:
-                    raise ValueError(
-                        f"The prompt carries {int(image_pad_mask[0].sum())} condition-image slots but the condition "
-                        f"latents need {cond_slots}. The vision-language processor resizes images below its minimum "
-                        f"pixel count, so a condition image this small ({cond_latent_height * 16}x"
-                        f"{cond_latent_width * 16}) does not line up. Train at a larger resolution."
-                    )
-                img_mask = torch.cat(
-                    [
-                        image_pad_mask,
-                        torch.ones(bsz, target_slots, dtype=image_pad_mask.dtype, device=accelerator.device),
-                    ],
-                    dim=1,
-                )
-                model_pred = transformer(
-                    hidden_states=packed_input,
-                    encoder_hidden_states=prompt_embeds,
-                    encoder_hidden_states_mask=prompt_embeds_mask,
-                    timestep=timesteps / 1000,
-                    img_shapes=img_shapes,
-                    img_mask=img_mask,
-                    return_dict=False,
-                )[0]
-                # The prediction spans the joint sequence, so keep the target's tail, as `__call__` does.
-                model_pred = model_pred[:, -packed_noisy_model_input.shape[1] :]
-                model_pred = QwenImage21Pipeline._unpack_latents(
-                    model_pred, latent_height * vae_scale_factor, latent_width * vae_scale_factor, vae_scale_factor
-                )
-
-                # these weighting schemes use a uniform timestep sampling
-                # and instead post-weight the loss
-                weighting = compute_loss_weighting_for_sd3(weighting_scheme=args.weighting_scheme, sigmas=sigmas)
-
-                target = noise - model_input
-                if args.with_prior_preservation:
-                    # Chunk the noise and model_pred into two parts and compute the loss on each part separately.
-                    model_pred, model_pred_prior = torch.chunk(model_pred, 2, dim=0)
-                    target, target_prior = torch.chunk(target, 2, dim=0)
-                    weighting, weighting_prior = torch.chunk(weighting, 2, dim=0)
-
-                    # Compute prior loss
-                    prior_loss = torch.mean(
-                        (weighting_prior.float() * (model_pred_prior.float() - target_prior.float()) ** 2).reshape(
-                            target_prior.shape[0], -1
-                        ),
-                        1,
-                    )
-                    prior_loss = prior_loss.mean()
-
-                # Compute regular loss.
-                loss = torch.mean(
-                    (weighting.float() * (model_pred.float() - target.float()) ** 2).reshape(target.shape[0], -1),
-                    1,
-                )
-                loss = loss.mean()
-
-                if args.with_prior_preservation:
-                    # Add the prior loss to the instance loss.
-                    loss = loss + args.prior_loss_weight * prior_loss
+                    noise,
+                    timesteps,
+                    prompt_embeds,
+                    prompt_embeds_mask,
+                    image_pad_mask,
+                ).mean()
 
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
@@ -2111,6 +2230,7 @@ def main(args):
                     log_intermediate_validation(global_step)
 
             logs ={"loss": loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}
+            train_losses_since_validation.append(logs["loss"])
             progress_bar.set_postfix(**logs)
             accelerator.log(logs, step=global_step)
 
