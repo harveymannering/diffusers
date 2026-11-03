@@ -38,8 +38,8 @@ DATASET=$(ls -d "$HF_HOME"/hub/datasets--harveymannering--exo-ego-pov-pairs/snap
 # footage), so the EMOTIC grids are generated with a prompt the LoRA has seen.
 PROMPT="Make the camera the POV perspective of the person in the red square, fisheye image"
 
-# Before training and then every 500 steps, the 20 emotic_test_20_box/*_annotated.png images (whole EMOTIC image
-# padded to square, red box only, as in exo-ego-pov-pairs) are run through the model
+# Before training and then every 500 steps, the 20 emotic_test_20/*_annotated.png images (512px square crop around
+# the person, red box plus pose skeleton) are run through the model
 # and saved as $OUT/validation_step_<step>.png (input | POV grid), starting with validation_step_0.png for the
 # untrained model; the final LoRA's grid is $OUT/test_step_<step>.png.
 # At the same steps the loss is computed on the held-out splits (validation = 200 PAWA Minecraft pairs,
@@ -69,10 +69,10 @@ accelerate launch --num_processes=1 --num_machines=1 --mixed_precision=bf16 --dy
   --lr_warmup_steps=200 \
   --max_train_steps=10000 \
   --checkpointing_steps=500 \
-  --rank=128 \
-  --lora_alpha=128 \
+  --rank=256 \
+  --lora_alpha=256 \
   --validation_prompt="$PROMPT" \
-  --validation_image=emotic_test_20_box \
+  --validation_image=emotic_test_20 \
   --validation_steps=500 \
   --validation_loss_splits=validation,validation_real \
   --seed="0"
