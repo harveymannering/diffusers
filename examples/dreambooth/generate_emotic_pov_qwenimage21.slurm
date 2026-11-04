@@ -12,18 +12,16 @@
 # Submit from this directory (diffusers/examples/dreambooth):  sbatch generate_emotic_pov_qwenimage21.slurm
 # Each array task takes every 16th EMOTIC image (34k people in total). Resubmitting skips finished people.
 # Quick test (one task, 10 images):  sbatch --array=0 generate_emotic_pov_qwenimage21.slurm --max_images 10
-# Any arguments after the script name are passed on, e.g. --num_images_per_person 4 or --annotation box.
+# Any arguments after the script name are passed on, e.g. --num_images_per_person 4 or --lora_scale 0.8.
+# Inputs are annotated like the exo-ego-pov-pairs training data (whole image padded to square, red box only) at
+# RESOLUTION, which must match train_qwenimage21_pov_lora.slurm's --resolution.
 #
-# One-time setup on the login node, on top of train_qwenimage21_pov_lora.slurm's (compute nodes run offline):
-#   export TORCH_HOME=/scratch/hgm1g14/cache_dir/torch
-#   conda activate gemma && pip install scipy
-#   python -c "import torchvision; torchvision.models.detection.keypointrcnn_resnet50_fpn(weights='COCO_V1')"
+# One-time setup on the login node, on top of train_qwenimage21_pov_lora.slurm's:  conda activate gemma && pip install scipy
 
 echo Script starting
 nvidia-smi
 
 export HF_HOME=/scratch/hgm1g14/cache_dir
-export TORCH_HOME=/scratch/hgm1g14/cache_dir/torch
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
@@ -31,14 +29,17 @@ conda activate gemma
 
 MODEL=$(ls -d "$HF_HOME"/hub/models--Qwen--Qwen-Image-2.1/snapshots/*/ | head -n 1)
 LORA=/scratch/hgm1g14/QwenLoRAOutputs/qwenimage21-pov/pytorch_lora_weights.safetensors
-OUT=/scratch/hgm1g14/QwenLoRAOutputs/emotic-pov
+RESOLUTION=512
+# A fresh folder: finished people are skipped, so reusing the old pose-annotated run's folder would keep its images
+OUT=/scratch/hgm1g14/QwenLoRAOutputs/emotic-pov-box${RESOLUTION}
 
 python generate_emotic_pov_qwenimage21.py \
   --emotic_root=/scratch/hgm1g14/EMOTIC_PAMI \
   --pretrained_model_name_or_path="$MODEL" \
   --lora_path="$LORA" \
   --output_dir="$OUT" \
-  --prompt="Make the camera the POV perspective of the person in the highlighted person, high quality photo" \
+  --prompt="Make the camera the POV perspective of the person in the red square, fisheye image" \
+  --resolution="$RESOLUTION" \
   --num_inference_steps=40 \
   --true_cfg_scale=1.0 \
   --num_images_per_person=1 \
