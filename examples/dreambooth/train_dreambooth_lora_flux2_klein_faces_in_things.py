@@ -35,7 +35,8 @@
 # Faces in Things inpainting variant of `train_dreambooth_lora_flux2_klein_img2img.py`. Changes from upstream:
 #   * `--cond_image_column` points at the binary mask column (white = region to generate). The condition image
 #     fed to the transformer is the target image with the masked region filled with grey (`mask_out`).
-#   * The flow matching loss is only computed inside the mask.
+#   * The flow matching loss is only computed inside the mask. With `--outside_mask_reg_weight > 0`, the prediction
+#     outside the mask is also pulled towards the base model's (LoRA disabled) prediction, DreamBooth-prior style.
 #   * Validation inpaints the first `--num_validation_images` rows of `--validation_split` with
 #     `Flux2KleinInpaintPipeline` and saves `validation_epoch_<epoch>.png` grids to `--output_dir`.
 # At inference, pass `mask_out(image, mask)` as `image` (and the mask as `mask_image`, strength=1.0) to
@@ -579,6 +580,15 @@ def parse_args(input_args=None):
         default=0,
         help=(
             "Number of subprocesses to use for data loading. 0 means that the data will be loaded in the main process."
+        ),
+    )
+    parser.add_argument(
+        "--outside_mask_reg_weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight of a regularization loss that keeps the LoRA's prediction outside the mask close to the base"
+            " model's (LoRA disabled) prediction for the same input. 0 disables it (no extra forward pass)."
         ),
     )
     parser.add_argument(
@@ -1790,6 +1800,20 @@ def main(args):
                 else:
                     guidance = None
 
+                if args.outside_mask_reg_weight > 0:
+                    # Base model prediction for the same input, used as the target outside the mask.
+                    unwrap_model(transformer).disable_adapters()
+                    with torch.no_grad():
+                        base_pred = transformer(
+                            hidden_states=packed_noisy_model_input,
+                            timestep=timesteps / 1000,
+                            guidance=guidance,
+                            encoder_hidden_states=prompt_embeds,
+                            txt_ids=text_ids,
+                            img_ids=model_input_ids,
+                            return_dict=False,
+                        )[0]
+                    unwrap_model(transformer).enable_adapters()
                 # Predict the noise residual
                 model_pred = transformer(
                     hidden_states=packed_noisy_model_input,  # (B, image_seq_len, C)
@@ -1816,10 +1840,19 @@ def main(args):
                 # Compute the loss inside the mask only, with the mask downsampled to the latent grid.
                 masks = batch["masks"].to(device=target.device, dtype=torch.float32)
                 masks = torch.nn.functional.interpolate(masks, size=target.shape[-2:], mode="area")
-                loss = (weighting.float() * (model_pred.float() - target.float()) ** 2 * masks).reshape(
-                    target.shape[0], -1
-                ).sum(1) / (masks.reshape(target.shape[0], -1).sum(1) * target.shape[1]).clamp(min=1.0)
-                loss = loss.mean()
+
+                def masked_mse(pred, tgt, region):
+                    err = (weighting.float() * (pred.float() - tgt.float()) ** 2 * region).reshape(tgt.shape[0], -1)
+                    norm = (region.reshape(tgt.shape[0], -1).sum(1) * tgt.shape[1]).clamp(min=1.0)
+                    return (err.sum(1) / norm).mean()
+
+                mask_loss = loss = masked_mse(model_pred, target, masks)
+                if args.outside_mask_reg_weight > 0:
+                    base_pred = Flux2KleinPipeline._unpack_latents_with_ids(
+                        base_pred[:, : orig_input_shape[1], :], model_input_ids
+                    )
+                    reg_loss = masked_mse(model_pred, base_pred, 1.0 - masks)
+                    loss = mask_loss + args.outside_mask_reg_weight * reg_loss
 
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
@@ -1861,7 +1894,13 @@ def main(args):
                         accelerator.save_state(save_path)
                         logger.info(f"Saved state to {save_path}")
 
-            logs = {"loss": loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}
+            logs = {
+                "loss": loss.detach().item(),
+                "mask_loss": mask_loss.detach().item(),
+                "lr": lr_scheduler.get_last_lr()[0],
+            }
+            if args.outside_mask_reg_weight > 0:
+                logs["reg_loss"] = reg_loss.detach().item()
             progress_bar.set_postfix(**logs)
             accelerator.log(logs, step=global_step)
 

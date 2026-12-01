@@ -1,7 +1,8 @@
 #!/bin/bash -l
 #SBATCH --account=ecs
 #SBATCH --partition=a100,swarm_a100,swarm_h100,l40,dual_h200,quad_h200
-#SBATCH --job-name=klein_fit_lora
+#SBATCH --job-name=klein_fit_lora_r256
+#SBATCH --output=%x_%j.out
 #SBATCH --nodes=1
 #SBATCH --gres=gpu:1
 #SBATCH --mem=128G
@@ -9,6 +10,7 @@
 #SBATCH --ntasks-per-node=1
 
 # Submit from this directory (diffusers/examples/dreambooth):  sbatch train_klein_faces_in_things_lora.slurm
+# Rank 256 run. lora_alpha=16 keeps alpha/rank = 1/16, the same LoRA scale as the rank-64 (alpha 4) baseline.
 #
 # One-time setup on the login node (compute nodes run offline):
 #   export HF_HOME=/scratch/hgm1g14/cache_dir   # same cache as below, so the job finds the downloads
@@ -27,7 +29,7 @@ export HF_DATASETS_OFFLINE=1
 
 conda activate gemma
 
-OUT=/scratch/hgm1g14/FluxLoRAOutputs/flux2-klein-faces-in-things  # LoRA, checkpoints and validation grids
+OUT=/scratch/hgm1g14/FluxLoRAOutputs/flux2-klein-faces-in-things-rank256  # LoRA, checkpoints and validation grids
 mkdir -p "$OUT"
 
 # The model snapshot lives either directly in the cache dir or under hub/; use whichever exists.
@@ -62,7 +64,7 @@ accelerate launch --num_processes=1 --num_machines=1 --mixed_precision=bf16 --dy
   --lr_warmup_steps=100 \
   --max_train_steps=3000 \
   --checkpointing_steps=500 \
-  --rank=64 \
+  --rank=256 --lora_alpha=16 \
   --validation_split="validation" \
   --num_validation_images=4 \
   --validation_epochs=2 \
